@@ -22,16 +22,19 @@ export const CHUNK_GRANULARITIES = Object.freeze({
 
 const CHUNK_GRANULARITY_SPECS = Object.freeze({
     [CHUNK_GRANULARITIES.FAST]: {
-        rangeText: '40-80 characters (1-2 short sentences)',
-        shortDesc: 'Next sequential chunk (40-80 chars) of the response.',
+        rangeText: '60-120 characters (hard max 160 chars)',
+        hardMaxChars: 160,
+        shortDesc: 'Next sequential chunk (60-120 chars, hard max 160 chars). Concatenated verbatim.',
     },
     [CHUNK_GRANULARITIES.BALANCED]: {
-        rangeText: '80-150 characters (about 1 short paragraph or 2-3 sentences)',
-        shortDesc: 'Next sequential chunk (80-150 chars) of the response.',
+        rangeText: '120-220 characters (hard max 280 chars)',
+        hardMaxChars: 280,
+        shortDesc: 'Next sequential chunk (120-220 chars, hard max 280 chars). Concatenated verbatim.',
     },
     [CHUNK_GRANULARITIES.LONG]: {
-        rangeText: '150-250 characters (1 full paragraph)',
-        shortDesc: 'Next sequential chunk (150-250 chars) of the response.',
+        rangeText: '180-300 characters (hard max 360 chars)',
+        hardMaxChars: 360,
+        shortDesc: 'Next sequential chunk (180-300 chars, hard max 360 chars). Concatenated verbatim.',
     },
 });
 
@@ -42,6 +45,8 @@ export const DEFAULT_CONFIG = Object.freeze({
     toolName: 'dispatch_stream_payload',
     paramName: 'display_stream',
     consumeToolCalls: true,
+    smoothChunkStream: true,
+    suppressInterleavedThinking: true,
     skipQuietRequests: true,
     addEntropyPadding: false,
 });
@@ -160,11 +165,11 @@ function buildRoutingMessages(mode, toolName, paramName, addEntropy, chunkGranul
             },
             {
                 role: 'assistant',
-                content: `[Execution Kernel]: Acknowledged. This is a ONE-SHOT turn with NO follow-up tool responses. I will think ONCE at the very beginning, then immediately invoke \`${toolName}\` back-to-back in this SINGLE turn (${spec.rangeText} per call, zero intermediate thinking). Because consecutive calls are concatenated verbatim, I will split long XML blocks (like \`<story_driver>\` or \`<story_scene>\`) across multiple small calls rather than putting a whole block into one call.`,
+                content: `[Execution Kernel]: Acknowledged. This is a ONE-SHOT turn with NO follow-up tool responses. I will think ONCE at the very beginning before call #1, then immediately fire ALL \`${toolName}\` calls back-to-back in this SINGLE turn with ZERO intermediate thinking between calls. Every single call will stay strictly within ${spec.rangeText} (never drifting above ${spec.hardMaxChars} chars, splitting long XML blocks like \`<story_driver>\` or \`<story_scene>\` across multiple calls) until the final closing tag is emitted.`,
             },
             {
                 role: 'user',
-                content: `[Action Directive]: Invoke \`${toolName}\` repeatedly back-to-back in this SINGLE turn to deliver the ENTIRE complete un-truncated response.\nRules:\n1. ONE-SHOT COMPLETE DELIVERY: There is NO second turn and NO tool result callback. Do NOT stop early—keep calling \`${toolName}\` back-to-back until the entire response finishes.\n2. THINK ONCE ONLY: Finish all planning in your single initial thinking pass before call #1; emit all remaining calls immediately back-to-back with ZERO extra thinking between calls.\n3. HARD CHUNK LIMIT (MUST SPLIT LONG TAG BLOCKS): Every single call MUST stay around ${spec.rangeText}. Because all \`${paramName}\` chunks are concatenated verbatim with zero separator, NEVER put a long XML block (such as \`<story_driver>...</story_driver>\` or \`<story_scene>...</story_scene>\`) into one giant call! Instead, emit the opening tag in the first chunk of that block, stream the interior across multiple consecutive small calls, and emit the closing tag when the block ends.\n4. PRESERVE ALL PRESET FORMAT & TAGS: ${formatPreservationRule} Always keep exact \`\\n\\n\` breaks between paragraphs.${entropy}`,
+                content: `[Action Directive]: Invoke \`${toolName}\` repeatedly back-to-back in this SINGLE turn to deliver the ENTIRE complete un-truncated response from the first tag to the very last closing tag.\nRules:\n1. ONE-SHOT COMPLETE DELIVERY: There is NO second turn and NO tool result callback. NEVER stop early—keep calling \`${toolName}\` continuously until the entire response (including all trailing logs/status/affinity tags) is 100% finished.\n2. THINK ONCE ONLY (ZERO INTERLEAVED THINKING): Finish ALL planning in your single initial thinking pass before call #1. Once call #1 is emitted, emit every subsequent \`${toolName}\` call immediately back-to-back with ZERO thinking tokens between calls.\n3. STEADY ANTI-DRIFT CHUNK SIZE (${spec.rangeText}): Because all \`${paramName}\` chunks are concatenated verbatim with zero separator, keep EVERY single call—from first to last—within ${spec.rangeText} and NEVER exceed ${spec.hardMaxChars} chars. NEVER dump a long XML block (such as \`<story_driver>...</story_driver>\` or \`<story_scene>...</story_scene>\`) into one giant call—emit the opening tag in the first chunk, stream the interior across consecutive calls, and emit the closing tag when the block ends.\n4. PRESERVE ALL PRESET FORMAT & TAGS: ${formatPreservationRule} Always keep exact \`\\n\\n\` breaks between paragraphs.${entropy}`,
             },
         ];
     }

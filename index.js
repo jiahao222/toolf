@@ -129,11 +129,19 @@ function mountSettingsUI() {
                 <div class="tcs-form-group" id="tcs-granularity-group" style="display: ${currentSettings.mode === CARRIER_MODES.CHUNKED_TOOL_CALL ? 'block' : 'none'};">
                     <label for="tcs-granularity-select">微 Tool Call 分段粒度</label>
                     <select id="tcs-granularity-select" class="tcs-select">
-                        <option value="${CHUNK_GRANULARITIES.FAST}" ${currentSettings.chunkGranularity === CHUNK_GRANULARITIES.FAST ? 'selected' : ''}>快响应（40~80 字/段，首段最快）</option>
-                        <option value="${CHUNK_GRANULARITIES.BALANCED}" ${currentSettings.chunkGranularity === CHUNK_GRANULARITIES.BALANCED ? 'selected' : ''}>均衡（80~150 字/段，推荐）</option>
-                        <option value="${CHUNK_GRANULARITIES.LONG}" ${currentSettings.chunkGranularity === CHUNK_GRANULARITIES.LONG ? 'selected' : ''}>长文稳态（150~250 字/段，适合 3000+ 字）</option>
+                        <option value="${CHUNK_GRANULARITIES.FAST}" ${currentSettings.chunkGranularity === CHUNK_GRANULARITIES.FAST ? 'selected' : ''}>快响应（60~120 字/段，短回复首字最快）</option>
+                        <option value="${CHUNK_GRANULARITIES.BALANCED}" ${currentSettings.chunkGranularity === CHUNK_GRANULARITIES.BALANCED ? 'selected' : ''}>均衡（120~220 字/段，防漂移推荐）</option>
+                        <option value="${CHUNK_GRANULARITIES.LONG}" ${currentSettings.chunkGranularity === CHUNK_GRANULARITIES.LONG ? 'selected' : ''}>长文稳态（180~300 字/段，咩咩等 8000+ 字预设推荐）</option>
                     </select>
-                    <div class="description" style="margin-top: 6px;">长文建议选「均衡」或「长文稳态」，避免单轮调用次数过多导致后半段被模型合并</div>
+                    <div class="description" style="margin-top: 6px;">长文预设建议选「长文稳态」以把总调用压在 20~35 次，防止中途截断或单块卡顿</div>
+                    <label class="tcs-checkbox-label" style="margin-top: 8px;">
+                        <input type="checkbox" id="tcs-smooth-stream-checkbox" ${currentSettings.smoothChunkStream ? 'checked' : ''}>
+                        <span>平滑微帧流式输出（消除方案 C 块状停顿，推荐）</span>
+                    </label>
+                    <label class="tcs-checkbox-label" style="margin-top: 6px;">
+                        <input type="checkbox" id="tcs-suppress-interleaved-checkbox" ${currentSettings.suppressInterleavedThinking ? 'checked' : ''}>
+                        <span>拦截中途交错思考（首块正文后吞掉重入思考帧，推荐）</span>
+                    </label>
                 </div>
 
                 <div class="tcs-form-group">
@@ -187,6 +195,8 @@ function mountSettingsUI() {
     const modeDesc = document.getElementById('tcs-mode-desc');
     const granularityGroup = document.getElementById('tcs-granularity-group');
     const granularitySelect = document.getElementById('tcs-granularity-select');
+    const smoothStreamCheckbox = document.getElementById('tcs-smooth-stream-checkbox');
+    const suppressInterleavedCheckbox = document.getElementById('tcs-suppress-interleaved-checkbox');
     const toolNameInput = document.getElementById('tcs-tool-name');
     const paramNameInput = document.getElementById('tcs-param-name');
     const consumeCheckbox = document.getElementById('tcs-consume-checkbox');
@@ -203,6 +213,8 @@ function mountSettingsUI() {
             toolName: toolNameInput.value.trim() || DEFAULT_CONFIG.toolName,
             paramName: paramNameInput.value.trim() || DEFAULT_CONFIG.paramName,
             consumeToolCalls: consumeCheckbox.checked,
+            smoothChunkStream: smoothStreamCheckbox.checked,
+            suppressInterleavedThinking: suppressInterleavedCheckbox.checked,
             skipQuietRequests: skipQuietCheckbox.checked,
             addEntropyPadding: entropyCheckbox.checked,
         };
@@ -219,6 +231,8 @@ function mountSettingsUI() {
     enabledCheckbox.addEventListener('change', updateState);
     modeSelect.addEventListener('change', updateState);
     granularitySelect.addEventListener('change', updateState);
+    smoothStreamCheckbox.addEventListener('change', updateState);
+    suppressInterleavedCheckbox.addEventListener('change', updateState);
     toolNameInput.addEventListener('change', updateState);
     paramNameInput.addEventListener('change', updateState);
     consumeCheckbox.addEventListener('change', updateState);

@@ -311,11 +311,11 @@ test('rewriteChatCompletionBody - 默认方案 C（单轮微 Tool Call）注入 
     assert.equal(parsed.responseSchema, undefined);
     assert.equal(parsed.tools.length, 1);
     assert.ok(parsed.tools[0].function.description.includes('世界观设定：霜星七号'));
-    assert.ok(parsed.messages[3].content.includes('40-80 characters'));
+    assert.ok(parsed.messages[3].content.includes('60-120 characters'));
 });
 
 test('ToolCarrierStreamInterceptor - OpenAI SSE 方案 C 单轮多次微 tool_calls 实时逐段解包并转为 stop', async () => {
-    const interceptor = new ToolCarrierStreamInterceptor(DEFAULT_CONFIG);
+    const interceptor = new ToolCarrierStreamInterceptor({ ...DEFAULT_CONFIG, smoothChunkStream: false });
     const resp = makeSseResponse([
         `data: ${JSON.stringify({ choices: [{ index: 0, delta: { role: 'assistant', tool_calls: [{ index: 0, id: 'call_1', type: 'function', function: { name: 'dispatch_stream_payload', arguments: JSON.stringify({ display_stream: '第一段正文，' }) } }] }, finish_reason: null }] })}\n\n`,
         `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: 'call_2', type: 'function', function: { name: 'dispatch_stream_payload', arguments: JSON.stringify({ display_stream: '第二段无缝衔接。\\n\\n' }) } }] }, finish_reason: null }] })}\n\n`,
@@ -350,7 +350,7 @@ test('ToolCarrierStreamInterceptor - OpenAI SSE 方案 C 单轮多次微 tool_ca
 });
 
 test('ToolCarrierStreamInterceptor - Gemini SSE 方案 C 多段 functionCall 顺序无缝输出', async () => {
-    const interceptor = new ToolCarrierStreamInterceptor(DEFAULT_CONFIG);
+    const interceptor = new ToolCarrierStreamInterceptor({ ...DEFAULT_CONFIG, smoothChunkStream: false });
     const resp = makeSseResponse([
         `data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: 'model', parts: [{ functionCall: { name: 'dispatch_stream_payload', args: { display_stream: '秋雨如瓢泼，' } } }] } }] })}\n\n`,
         `data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: 'model', parts: [{ functionCall: { name: 'dispatch_stream_payload', args: { display_stream: '秋雨如瓢泼，' } } }] } }] })}\n\n`,
@@ -406,4 +406,97 @@ test('ToolCarrierStreamInterceptor - OpenAI 非流式 JSON 方案 C 多段 tool_
     assert.equal(json.choices[0].message.content, '前半句，后半句。');
     assert.equal(json.choices[0].message.tool_calls, undefined);
     assert.equal(json.choices[0].finish_reason, 'stop');
+});
+
+test('ToolCarrierStreamInterceptor - 方案 C 拦截中途交错思考但保留开头初始思考（OpenAI + Gemini）', async () => {
+    const interceptor = new ToolCarrierStreamInterceptor({
+        ...DEFAULT_CONFIG,
+        smoothChunkStream: false,
+        suppressInterleavedThinking: true,
+    });
+
+    // 1. OpenAI SSE
+    const openaiResp = makeSseResponse([
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: '初始思考保留' }, finish_reason: null }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'dispatch_stream_payload', arguments: JSON.stringify({ display_stream: '第一块正文。' }) } }] }, finish_reason: null }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { reasoning_content: '中途交错思考应被吞掉' }, finish_reason: null }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { tool_calls: [{ index: 1, id: 'c2', type: 'function', function: { name: 'dispatch_stream_payload', arguments: JSON.stringify({ display_stream: '第二块正文。' }) } }] }, finish_reason: null }] })}\n\n`,
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
+        'data: [DONE]\n\n',
+    ]);
+    const wrappedOpenAi = interceptor.wrapEventStreamResponse(openaiResp, {
+        mode: CARRIER_MODES.CHUNKED_TOOL_CALL,
+        toolName: 'dispatch_stream_payload',
+        paramName: 'display_stream',
+        clientToolNames: new Set(),
+        isGemini: false,
+    });
+    const openaiEvents = await readSseEvents(wrappedOpenAi);
+    const reasonings = openaiEvents.filter(e => e !== '[DONE]' && e.choices?.[0]?.delta?.reasoning_content).map(e => e.choices[0].delta.reasoning_content);
+    const contents = openaiEvents.filter(e => e !== '[DONE]' && e.choices?.[0]?.delta?.content).map(e => e.choices[0].delta.content);
+    assert.deepEqual(reasonings, ['初始思考保留']);
+    assert.equal(contents.join(''), '第一块正文。第二块正文。');
+
+    // 2. Gemini SSE
+    const geminiResp = makeSseResponse([
+        `data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: 'model', parts: [{ thought: true, text: '开头思考' }] } }] })}\n\n`,
+        `data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: 'model', parts: [{ functionCall: { name: 'dispatch_stream_payload', args: { display_stream: '片段A' } } }] } }] })}\n\n`,
+        `data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: 'model', parts: [{ thought: true, text: '中途重入思考' }] } }] })}\n\n`,
+        `data: ${JSON.stringify({ candidates: [{ index: 0, content: { role: 'model', parts: [{ functionCall: { name: 'dispatch_stream_payload', args: { display_stream: '片段B' } } }] }, finishReason: 'STOP' }] })}\n\n`,
+    ]);
+    const wrappedGemini = interceptor.wrapEventStreamResponse(geminiResp, {
+        mode: CARRIER_MODES.CHUNKED_TOOL_CALL,
+        toolName: 'dispatch_stream_payload',
+        paramName: 'display_stream',
+        clientToolNames: new Set(),
+        isGemini: true,
+    });
+    const geminiEvents = await readSseEvents(wrappedGemini);
+    const thoughts = [];
+    const texts = [];
+    for (const ev of geminiEvents) {
+        for (const p of ev.candidates?.[0]?.content?.parts || []) {
+            if (p.thought) thoughts.push(p.text);
+            else if (p.text) texts.push(p.text);
+        }
+    }
+    assert.deepEqual(thoughts, ['开头思考']);
+    assert.equal(texts.join(''), '片段A片段B');
+});
+
+test('ToolCarrierStreamInterceptor - 方案 C 平滑微帧流式将整块正文拆成多微帧且不丢字不劈裂 emoji', async () => {
+    const interceptor = new ToolCarrierStreamInterceptor({
+        ...DEFAULT_CONFIG,
+        smoothChunkStream: true,
+    });
+    const encoder = new TextEncoder();
+    const longChunk = '海风顺着曲折的洞口灌进来，带着浓重的咸涩味与温热甜香📅📍💞，火红的长发在昏黄水光下轻轻摇曳。';
+    const stream = new ReadableStream({
+        async start(controller) {
+            controller.enqueue(encoder.encode(
+                `data: ${JSON.stringify({ id: 'chatcmpl-1', choices: [{ index: 0, delta: { tool_calls: [{ index: 0, id: 'c1', type: 'function', function: { name: 'dispatch_stream_payload', arguments: JSON.stringify({ display_stream: longChunk }) } }] }, finish_reason: null }] })}\n\n`,
+            ));
+            await new Promise(r => setTimeout(r, 120));
+            controller.enqueue(encoder.encode(
+                `data: ${JSON.stringify({ id: 'chatcmpl-1', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] })}\n\n`,
+            ));
+            controller.enqueue(encoder.encode('data: [DONE]\n\n'));
+            controller.close();
+        },
+    });
+    const resp = new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+    });
+    const wrapped = interceptor.wrapEventStreamResponse(resp, {
+        mode: CARRIER_MODES.CHUNKED_TOOL_CALL,
+        toolName: 'dispatch_stream_payload',
+        paramName: 'display_stream',
+        clientToolNames: new Set(),
+        isGemini: false,
+    });
+    const events = await readSseEvents(wrapped);
+    const frames = events.filter(e => e !== '[DONE]' && e.choices?.[0]?.delta?.content).map(e => e.choices[0].delta.content);
+    assert.ok(frames.length >= 2, `期望拆分为多微帧，实际仅 ${frames.length} 帧`);
+    assert.equal(frames.join(''), longChunk);
 });

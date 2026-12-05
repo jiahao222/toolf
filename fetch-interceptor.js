@@ -248,20 +248,117 @@ export class ToolCarrierStreamInterceptor {
         const openaiToolCallIds = new Map();
         const carrierToolIndices = new Set();
         const isChunkedToolMode = meta.mode === CARRIER_MODES.CHUNKED_TOOL_CALL;
+        const smoothDripEnabled = isChunkedToolMode && Boolean(self.config.smoothChunkStream);
+        const suppressInterleaved = isChunkedToolMode && Boolean(self.config.suppressInterleavedThinking);
         let sawCarrierToolCall = false;
         let googleToolEmitted = '';
         let utf8Remainder = '';
+        let activeController = null;
+        let lastOpenAiTemplate = null;
 
         const textDecoder = new TextDecoder('utf-8');
         const textEncoder = new TextEncoder();
+
+        const sliceSafeUtf16 = (str, maxLen) => {
+            if (str.length <= maxLen) return str.length;
+            const code = str.charCodeAt(maxLen - 1);
+            if (code >= 0xD800 && code <= 0xDBFF && maxLen < str.length) {
+                return maxLen + 1;
+            }
+            return maxLen;
+        };
+
+        const emitSyntheticText = (controller, text) => {
+            if (!text || !controller) return;
+            const synthetic = meta.isGemini
+                ? { candidates: [{ index: 0, content: { role: 'model', parts: [{ text }] } }] }
+                : {
+                    ...(lastOpenAiTemplate || {}),
+                    choices: [{ index: 0, delta: { content: text }, finish_reason: null }],
+                };
+            controller.enqueue(textEncoder.encode(`data: ${JSON.stringify(synthetic)}\n\n`));
+        };
+
+        const DRIP_TICK_MS = 28;
+        const dripState = {
+            queue: '',
+            timer: null,
+            closed: false,
+            lastPushAt: 0,
+            avgIntervalMs: 1800,
+            push(text, controller) {
+                if (!text || this.closed) return;
+                const now = Date.now();
+                if (this.lastPushAt > 0) {
+                    const gap = now - this.lastPushAt;
+                    if (gap >= 80 && gap <= 10000) {
+                        this.avgIntervalMs = Math.round(this.avgIntervalMs * 0.6 + gap * 0.4);
+                    }
+                }
+                this.lastPushAt = now;
+                this.queue += text;
+                this.ensureTimer(controller);
+            },
+            ensureTimer(controller) {
+                if (this.timer !== null || this.closed || !this.queue) return;
+                this.timer = setInterval(() => {
+                    if (this.closed || !this.queue) {
+                        this.stopTimer();
+                        return;
+                    }
+                    const targetWindowMs = Math.min(4500, Math.max(240, this.avgIntervalMs * 0.88));
+                    const ticks = Math.max(1, Math.round(targetWindowMs / DRIP_TICK_MS));
+                    const rawStep = Math.max(3, Math.ceil(this.queue.length / ticks));
+                    const cut = sliceSafeUtf16(this.queue, rawStep);
+                    const piece = this.queue.slice(0, cut);
+                    this.queue = this.queue.slice(cut);
+                    try {
+                        emitSyntheticText(controller, piece);
+                    } catch {
+                        this.closed = true;
+                        this.queue = '';
+                        this.stopTimer();
+                        return;
+                    }
+                    if (!this.queue) {
+                        this.stopTimer();
+                    }
+                }, DRIP_TICK_MS);
+            },
+            flushAll(controller) {
+                this.stopTimer();
+                if (!this.closed && this.queue) {
+                    const rest = this.queue;
+                    this.queue = '';
+                    emitSyntheticText(controller, rest);
+                }
+            },
+            stopTimer() {
+                if (this.timer !== null) {
+                    clearInterval(this.timer);
+                    this.timer = null;
+                }
+            },
+            close(controller) {
+                this.flushAll(controller);
+                this.closed = true;
+            },
+        };
 
         /**
          * 处理单条 OpenAI choices SSE chunk
          * @param {any} parsed
          * @returns {{ mutated: boolean, drop: boolean }}
          */
-        const transformOpenAiChunk = (parsed) => {
+        const transformOpenAiChunk = (parsed, controller) => {
             let mutated = false;
+            if (!lastOpenAiTemplate && parsed && typeof parsed === 'object') {
+                lastOpenAiTemplate = {};
+                if (parsed.id) lastOpenAiTemplate.id = parsed.id;
+                if (parsed.object) lastOpenAiTemplate.object = parsed.object;
+                if (parsed.created) lastOpenAiTemplate.created = parsed.created;
+                if (parsed.model) lastOpenAiTemplate.model = parsed.model;
+            }
             const choice = parsed.choices?.[0];
             if (!choice || typeof choice !== 'object') {
                 return { mutated: false, drop: false };
@@ -269,11 +366,26 @@ export class ToolCarrierStreamInterceptor {
 
             const delta = choice.delta;
             if (!delta || typeof delta !== 'object') {
+                if (choice.finish_reason !== null && choice.finish_reason !== undefined) {
+                    dripState.flushAll(controller);
+                }
                 if (sawCarrierToolCall && self.config.consumeToolCalls && choice.finish_reason === 'tool_calls') {
                     choice.finish_reason = 'stop';
                     mutated = true;
                 }
                 return { mutated, drop: false };
+            }
+
+            // 方案 C 交错思考抑制：首块 tool_call 发出后，吞掉中途重入的 reasoning_content / reasoning，防止思考框反复闪烁重开
+            if (suppressInterleaved && sawCarrierToolCall) {
+                if (delta.reasoning_content !== undefined) {
+                    delete delta.reasoning_content;
+                    mutated = true;
+                }
+                if (delta.reasoning !== undefined) {
+                    delete delta.reasoning;
+                    mutated = true;
+                }
             }
 
             // 清理 TauriTavern gemini.rs 末尾补发的 delta.native，避免把已消费的合成 functionCall 回放进历史
@@ -361,7 +473,16 @@ export class ToolCarrierStreamInterceptor {
                 mutated = true;
             }
 
-            if (choice.finish_reason !== null && choice.finish_reason !== undefined) {
+            // 方案 C 平滑微帧流式：将单次 tool_call 攒满的整块正文交给自适应微滴缓冲器平滑吐出，消除块状停顿
+            const hasFinishReason = choice.finish_reason !== null && choice.finish_reason !== undefined;
+            if (smoothDripEnabled && sawCarrierToolCall && !hasFinishReason && typeof delta.content === 'string' && delta.content.length > 0) {
+                dripState.push(delta.content, controller);
+                delete delta.content;
+                mutated = true;
+            }
+
+            if (hasFinishReason) {
+                dripState.flushAll(controller);
                 let tail = '';
                 if (textExtractor && !sawCarrierToolCall) {
                     tail += textExtractor.flush();
@@ -398,7 +519,7 @@ export class ToolCarrierStreamInterceptor {
          * @param {any} parsed
          * @returns {{ mutated: boolean, drop: boolean }}
          */
-        const transformGeminiChunk = (parsed) => {
+        const transformGeminiChunk = (parsed, controller) => {
             let mutated = false;
             const candidate = parsed.candidates?.[0];
             if (!candidate || typeof candidate !== 'object') {
@@ -414,8 +535,12 @@ export class ToolCarrierStreamInterceptor {
                         continue;
                     }
 
-                    // 思考过程原样透传
+                    // 思考过程：开头思考原样透传；方案 C 首块正文开始后的交错思考按配置静默过滤
                     if (part.thought === true) {
+                        if (suppressInterleaved && sawCarrierToolCall) {
+                            mutated = true;
+                            continue;
+                        }
                         nextParts.push(part);
                         continue;
                     }
@@ -439,7 +564,12 @@ export class ToolCarrierStreamInterceptor {
                                 googleToolEmitted += fullOrDelta;
                             }
                         }
-                        if (deltaText || part.thoughtSignature) {
+                        if (smoothDripEnabled && deltaText && !candidate.finishReason) {
+                            dripState.push(deltaText, controller);
+                            if (part.thoughtSignature) {
+                                nextParts.push({ text: '', thoughtSignature: part.thoughtSignature });
+                            }
+                        } else if (deltaText || part.thoughtSignature) {
                             const textPart = { text: deltaText };
                             if (part.thoughtSignature) {
                                 textPart.thoughtSignature = part.thoughtSignature;
@@ -465,6 +595,10 @@ export class ToolCarrierStreamInterceptor {
                     nextParts.push(part);
                 }
 
+                if (candidate.finishReason) {
+                    dripState.flushAll(controller);
+                }
+
                 if (candidate.finishReason && textExtractor && !sawCarrierToolCall) {
                     const tail = textExtractor.flush();
                     if (tail) {
@@ -476,11 +610,14 @@ export class ToolCarrierStreamInterceptor {
                 if (mutated) {
                     candidate.content.parts = nextParts;
                 }
-            } else if (candidate.finishReason && textExtractor && !sawCarrierToolCall) {
-                const tail = textExtractor.flush();
-                if (tail) {
-                    candidate.content = { role: 'model', parts: [{ text: tail }] };
-                    mutated = true;
+            } else if (candidate.finishReason) {
+                dripState.flushAll(controller);
+                if (textExtractor && !sawCarrierToolCall) {
+                    const tail = textExtractor.flush();
+                    if (tail) {
+                        candidate.content = { role: 'model', parts: [{ text: tail }] };
+                        mutated = true;
+                    }
                 }
             }
 
@@ -498,6 +635,7 @@ export class ToolCarrierStreamInterceptor {
 
             const rawData = trimmed.slice(5).trim();
             if (rawData === '[DONE]') {
+                dripState.close(controller);
                 let tail = '';
                 if (textExtractor && !sawCarrierToolCall) {
                     tail += textExtractor.flush();
@@ -506,10 +644,7 @@ export class ToolCarrierStreamInterceptor {
                     tail += ex.flush();
                 }
                 if (tail) {
-                    const synthetic = meta.isGemini
-                        ? { candidates: [{ index: 0, content: { role: 'model', parts: [{ text: tail }] } }] }
-                        : { choices: [{ index: 0, delta: { content: tail }, finish_reason: null }] };
-                    controller.enqueue(textEncoder.encode(`data: ${JSON.stringify(synthetic)}\n\n`));
+                    emitSyntheticText(controller, tail);
                 }
                 controller.enqueue(textEncoder.encode(line + '\n'));
                 return;
@@ -525,9 +660,9 @@ export class ToolCarrierStreamInterceptor {
 
             let result = { mutated: false, drop: false };
             if (Array.isArray(parsed.candidates)) {
-                result = transformGeminiChunk(parsed);
+                result = transformGeminiChunk(parsed, controller);
             } else if (Array.isArray(parsed.choices)) {
-                result = transformOpenAiChunk(parsed);
+                result = transformOpenAiChunk(parsed, controller);
             }
 
             if (result.drop) {
@@ -542,6 +677,7 @@ export class ToolCarrierStreamInterceptor {
 
         const transformStream = new TransformStream({
             transform(chunk, controller) {
+                activeController = controller;
                 const text = utf8Remainder + textDecoder.decode(chunk, { stream: true });
                 const lines = text.split(/\r?\n/);
                 utf8Remainder = lines.pop() || '';
@@ -550,6 +686,7 @@ export class ToolCarrierStreamInterceptor {
                 }
             },
             flush(controller) {
+                activeController = controller;
                 const remaining = utf8Remainder + textDecoder.decode();
                 utf8Remainder = '';
                 if (remaining) {
@@ -559,6 +696,7 @@ export class ToolCarrierStreamInterceptor {
                         }
                     }
                 }
+                dripState.close(controller);
             },
         });
 
